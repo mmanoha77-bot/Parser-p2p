@@ -1,0 +1,47 @@
+name: P2P бот - поиск связок и отправка в Telegram
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # каждые 10 минут (GitHub может опаздывать)
+  workflow_dispatch:          # и кнопка ручного запуска
+
+# Не запускать два экземпляра одновременно
+concurrency:
+  group: p2p-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Скачать код репозитория
+        uses: actions/checkout@v4
+
+      - name: Установить Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Установить зависимости
+        run: pip install -r requirements.txt
+
+      - name: Восстановить память (что уже отправлено)
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: p2p-state-${{ github.run_id }}
+          restore-keys: |
+            p2p-state-
+
+      - name: Найти связки и отправить в Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/run_bot.py
+
+      - name: Сохранить память
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: p2p-state-${{ github.run_id }}
