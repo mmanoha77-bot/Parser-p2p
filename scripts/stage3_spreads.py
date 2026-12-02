@@ -5,7 +5,7 @@
 спред = B - A. Площадки могут быть любыми, в том числе одна и та же.
 
 Объявление считается пригодным, если:
-  1) цена не далека от рынка (не выброс вроде 41.00 среди 46-47);
+  1) цена не «слишком хороша для рынка» (выброс вроде покупки по 41.00 при рынке 46-47);
   2) процент выполненных сделок не слишком низкий;
   3) есть остаток, а лимиты дают сделку не меньше MIN_DEAL_UAH.
 Связка пригодна, если у объявлений покупки и продажи ПЕРЕСЕКАЕТСЯ допустимый
@@ -20,7 +20,8 @@ import stage1_fetch as s1
 
 # ---------- НАСТРОЙКИ (можно менять) ----------
 MIN_SPREAD = 0.90            # минимальный спред, грн за 1 USDT
-MAX_PRICE_DEVIATION = 0.03   # цена дальше 3% от медианы стороны = нерыночная
+MAX_PRICE_DEVIATION = 0.05   # покупка дешевле / продажа дороже эталона больше чем на 5% = нерыночная
+REF_TOP = 5                  # эталон цены = медиана лучших 5 цен каждой биржи
 MIN_COMPLETION = 80.0        # минимум % выполненных сделок (если известен)
 MIN_DEAL_UAH = 3000          # минимальный объём сделки в грн, чтобы связка имела смысл
 TOP_N = 5                    # сколько связок в топе
@@ -42,17 +43,36 @@ def usable_range(a):
     return vmin, vmax
 
 
-def clean(ads, log, side):
-    """Фильтр нерыночных объявлений одной стороны (BUY или SELL)."""
+def reference_price(ads, side):
+    """Эталон цены стороны: медиана лучших REF_TOP цен каждой биржи.
+    Не зависит от глубины стакана (в отличие от медианы всего списка)."""
+    by_ex = {}
+    for a in ads:
+        by_ex.setdefault(a["exchange"], []).append(a["price"])
+    top = []
+    for prices in by_ex.values():
+        prices.sort(reverse=(side == "SELL"))
+        top.extend(prices[:REF_TOP])
+    return statistics.median(top)
+
+
+def clean(ads, log, side, label):
+    """Фильтр нерыночных объявлений одной стороны (side = BUY или SELL).
+    Отсеиваем только СЛИШКОМ ВЫГОДНЫЕ цены: покупка сильно дешевле эталона
+    или продажа сильно дороже. Дальние (невыгодные) объявления не мешают."""
     if not ads:
         return []
-    med = statistics.median(a["price"] for a in ads)
-    drop = {"цена далека от рынка": 0, "низкий % выполненных": 0,
+    ref = reference_price(ads, side)
+    drop = {"слишком выгодная цена (выброс)": 0, "низкий % выполненных": 0,
             "нет остатка / лимиты не подходят": 0}
     kept = []
     for a in ads:
-        if abs(a["price"] - med) / med > MAX_PRICE_DEVIATION:
-            drop["цена далека от рынка"] += 1
+        if side == "BUY":
+            too_good = a["price"] < ref * (1 - MAX_PRICE_DEVIATION)
+        else:
+            too_good = a["price"] > ref * (1 + MAX_PRICE_DEVIATION)
+        if too_good:
+            drop["слишком выгодная цена (выброс)"] += 1
             continue
         if a["rate"] is not None and a["rate"] < MIN_COMPLETION:
             drop["низкий % выполненных"] += 1
@@ -62,7 +82,7 @@ def clean(ads, log, side):
             drop["нет остатка / лимиты не подходят"] += 1
             continue
         kept.append({**a, "vmin": rng[0], "vmax": rng[1]})
-    log(f"  {side}: всего {len(ads)}, медиана цены {med:.2f}, осталось {len(kept)}; "
+    log(f"  {label}: всего {len(ads)}, эталон цены {ref:.2f}, осталось {len(kept)}; "
         f"отсеяно: " + ", ".join(f"{k} - {v}" for k, v in drop.items()))
     return kept
 
@@ -105,8 +125,8 @@ def main():
         raw[side].extend(a for a in items if a["price"])
 
     log("ФИЛЬТР НЕРЫНОЧНЫХ ОБЪЯВЛЕНИЙ:")
-    buys = clean(raw["BUY"], log, "BUY (я покупаю)")
-    sells = clean(raw["SELL"], log, "SELL (я продаю)")
+    buys = clean(raw["BUY"], log, "BUY", "BUY (я покупаю)")
+    sells = clean(raw["SELL"], log, "SELL", "SELL (я продаю)")
     log()
 
     total, ranked = find_pairs(buys, sells)
