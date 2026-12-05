@@ -56,12 +56,13 @@ def pct(x):
     return round(v * 100, 1) if v <= 1 else round(v, 1)
 
 
-def make_ad(exchange, side, price, avail, mn, mx, methods, nick, orders, rate):
+def make_ad(exchange, side, price, avail, mn, mx, methods, nick, orders, rate, text=""):
     return {
         "exchange": exchange, "side": side, "price": num(price),
         "avail": num(avail), "min": num(mn), "max": num(mx),
         "methods": [str(m) for m in (methods or [])],
         "nick": nick, "orders": num(orders), "rate": pct(rate),
+        "text": str(text or ""),
     }
 
 
@@ -88,7 +89,8 @@ def fetch_binance(side):
                 adv.get("minSingleTransAmount"),
                 first(adv, "dynamicMaxSingleTransAmount", "maxSingleTransAmount"),
                 methods, usr.get("nickName"), usr.get("monthOrderCount"),
-                usr.get("monthFinishRate")))
+                usr.get("monthFinishRate"),
+                " ".join(x for x in (adv.get("remarks"), adv.get("autoReplyMsg")) if x)))
         time.sleep(0.5)
     return ads, keys
 
@@ -118,7 +120,8 @@ def fetch_bybit(side):
                 it.get("payments"),          # у Bybit тут номера способов оплаты
                 first(it, "nickName"),
                 first(it, "recentOrderNum", "orderNum"),
-                first(it, "recentExecuteRate", "executeRate")))
+                first(it, "recentExecuteRate", "executeRate"),
+                it.get("remark")))
         time.sleep(0.5)
     return ads, keys
 
