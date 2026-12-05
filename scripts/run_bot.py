@@ -10,14 +10,26 @@
 Состояние (что уже отправлено) хранится в state.json, который GitHub Actions
 сохраняет между запусками (кэш).
 
-КАЛЬКУЛЯТОР: напишите боту сумму в гривнах (например 15000, 15 000 или 15к, можно и
-«/calc 15000»). При ближайшей проверке бот ответит, сколько можно заработать на этой сумме
-по лучшим связкам (с учётом лимитов объявлений). Отвечает только на сообщения из вашего чата.
+ФИЛЬТР ОПИСАНИЙ: из расчёта убираются объявления, где в описании (Binance, Bybit) или в названии
+способа оплаты есть требование QR-кода, оплаты на «банку» (монобанку), на компанию / ФОП / КВЕД, «конверт».
+У OKX текста описания в данных нет, поэтому там этот фильтр не работает.
+Слова можно менять в BAD_PATTERNS. В логе видно, что именно было убрано.
+
+КАЛЬКУЛЯТОР (личные сообщения боту, ответ при ближайшей проверке). Величины: зазор (спред),
+бюджет, круги (сколько раз повторить цикл покупка-продажа), профит. Любые три из них -> четвёртая:
+  «1.5 15000 3»                 - зазор 1,5, бюджет 15 000, 3 круга -> профит
+  «1.5 15000 3 500»             - порядок: зазор, бюджет, круги, профит (недостающее считается)
+  «зазор 1.5 бюджет 15к круги 3» - то же словами
+  «15000 1.5»                   - один круг
+  «15000»                       - лучшие связки на рынке для этой суммы
+Кнопка «🧮 Калькулятор» под полем ввода показывает подсказку. Отвечает всем, кто написал боту
+(CALC_FOR_EVERYONE). Сигналы со связками получает только владелец.
 
 Токен и chat ID берутся из переменных TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID
 (в GitHub - из Secrets). Если их нет, бот работает «вхолостую»: печатает сообщение в лог.
 """
 import json
+import math
 import os
 import re
 import sys
@@ -36,9 +48,26 @@ NEW_AFTER_GAP = 30 * 60       # связка, не виденная дольше
 SPREAD_JUMP = 0.30            # рост спреда на 0,30 грн = новый сигнал
 KEEP_SECONDS = 24 * 3600      # сколько хранить память о связке
 CALC_MAX_AGE = 3600           # запросы калькулятора старше часа игнорируем
-CALC_TOP = 5                  # сколько связок показывать в ответе калькулятора
-CALC_MAX_REPLIES = 5          # не больше столько ответов за один запуск
+CALC_TOP = 5                  # сколько связок показывать в ответе «по сумме»
+CALC_MAX_REPLIES = 10         # не больше столько ответов за один запуск
+CALC_MAX_PER_CHAT = 3         # не больше столько ответов одному человеку за запуск
+CALC_FOR_EVERYONE = True      # True: калькулятор отвечает всем; False: только владельцу
+FILTER_TEXT = True            # убирать объявления по описанию (см. BAD_PATTERNS)
+SHOW_REMOVED_SAMPLES = 8      # сколько примеров убранных объявлений печатать в лог
+
+# Что считать «плохим» объявлением. Текст приводится к нижнему регистру.
+BAD_PATTERNS = [
+    ("QR-код", r"\bqr\b|qr[\s-]?код|кюар|кьюар|кью[\s-]?ар|куар"),
+    ("компания / ФОП / КВЕД", r"\bкв[еэ]д|\bkved|\bфоп\b|\bтов\b|юр\.?\s?лиц|юрлиц|юридич|компани|\bооо\b"),
+    ("банка (монобанка)", r"(?:на|через)\s+(?:моно\s*)?банк[ауой]\b|моно\s*банк[ауой]\b|\bjar\b|баночк"),
+    ("конверт", r"\bконверт(?:[ауыиеой]|ом|ах|ами|ов)?\b"),
+]
+# Если перед словом стоит отрицание («без QR», «не ФОП»), объявление не убираем.
+NEGATION = re.compile(r"\b(?:не|нет|без|no|not|ні|немає)\b")
 # -------------------------------
+
+REPLY_KB = {"keyboard": [[{"text": "🧮 Калькулятор"}]],
+            "resize_keyboard": True, "is_persistent": True}
 
 
 def load_state():
@@ -105,41 +134,156 @@ def build_message(ranked, new_keys):
         lines.append("")
     if new_keys:
         lines.append("🆕 - новая связка")
+    lines.append("🧮 Посчитать профит: кнопка «Калькулятор» или напишите боту, "
+                 "например: 1.5 15000 3 (зазор, бюджет, круги)")
     return "\n".join(lines).strip()
 
 
-def send_telegram(token, chat_id, text):
+def send_telegram(token, chat_id, text, reply_markup=None):
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     try:
         r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                          json={"chat_id": chat_id, "text": text,
-                                "disable_web_page_preview": True}, timeout=20)
+                          json=payload, timeout=20)
     except Exception as e:  # noqa: BLE001  (без текста ошибки: в нём может быть токен)
         raise RuntimeError(f"Telegram: сбой соединения ({type(e).__name__})") from None
     if not r.ok:
         raise RuntimeError(f"Telegram: HTTP {r.status_code} {r.text[:200]}")
 
 
+def send_signal(token, chat_id, text):
+    """Сообщение со связками + кнопка «Калькулятор». Если Telegram отклонил кнопку - без неё."""
+    try:
+        send_telegram(token, chat_id, text, REPLY_KB)
+    except RuntimeError:
+        send_telegram(token, chat_id, text)
+
+
+# ---------- ФИЛЬТР ОПИСАНИЙ ----------
+
+def bad_reason(ad):
+    """(причина, фрагмент текста) если объявление нужно убрать, иначе None."""
+    text = ((ad.get("text") or "") + " " + " ".join(ad.get("methods") or [])).lower()
+    for label, pat in BAD_PATTERNS:
+        for m in re.finditer(pat, text):
+            if NEGATION.search(text[max(0, m.start() - 25):m.start()]):
+                continue
+            snippet = text[max(0, m.start() - 20):m.end() + 20].replace("\n", " ")
+            return label, snippet
+    return None
+
+
+def drop_bad(ads, log):
+    if not FILTER_TEXT:
+        return ads
+    kept, removed, per_ex = [], [], {}
+    for a in ads:
+        r = bad_reason(a)
+        if r:
+            removed.append((a, r))
+            per_ex[a["exchange"]] = per_ex.get(a["exchange"], 0) + 1
+        else:
+            kept.append(a)
+    if removed:
+        log(f"Фильтр описаний: убрано {len(removed)} из {len(ads)} (" +
+            ", ".join(f"{k}: {v}" for k, v in sorted(per_ex.items())) + ")")
+        for a, (label, snippet) in removed[:SHOW_REMOVED_SAMPLES]:
+            log(f"   - {a['exchange']} {a['price']:.2f}: {label}: «{snippet.strip()}»")
+    return kept
+
+
 # ---------- КАЛЬКУЛЯТОР ----------
 
 HELP_TEXT = ("🧮 Калькулятор профита\n"
-             "Отправьте сумму в гривнах, например: 15000, 15 000 или 15к.\n"
-             "Я посчитаю профит по лучшим связкам для этой суммы (без комиссий).\n"
-             "Ответ приходит при ближайшей проверке (до 10-15 минут).")
+             "Напишите: зазор, бюджет, круги (сколько раз повторить цикл), профит. "
+             "Любые три значения, четвёртое я посчитаю.\n\n"
+             "Примеры:\n"
+             "1.5 15000 3 - зазор 1,5 грн, бюджет 15 000, 3 круга -> профит\n"
+             "1.5 15000 - один круг\n"
+             "1.5 - 15000 - 3 - 500 - по порядку: зазор, бюджет, круги, профит\n"
+             "зазор 1.5 круги 4 профит 2000 - посчитаю нужный бюджет\n"
+             "бюджет 20к круги 3 профит 1500 - посчитаю нужный зазор\n"
+             "зазор 1.5 бюджет 15к профит 3000 - сколько нужно кругов\n"
+             "15000 - покажу лучшие связки на рынке для этой суммы\n\n"
+             "Расчёт без комиссий. Ответ приходит при ближайшей проверке (до 10-15 минут).")
+
+KEYWORDS = {
+    "budget": ("бюджет", "budget", "сумма", "сума"),
+    "spread": ("зазор", "спред", "разниц", "різниц", "spread", "gap"),
+    "profit": ("профит", "профіт", "прибыль", "прибут", "profit"),
+    "rounds": ("круг", "раунд", "цикл", "оборот", "round"),
+    "price": ("цена", "ціна", "курс", "price"),
+}
 
 
-def parse_amount(text):
-    """'15000', '15 000', '15к', '/calc 15000' -> 15000.0; иначе None."""
+def _field_of(word):
+    for field, keys in KEYWORDS.items():
+        if any(word.startswith(k) for k in keys):
+            return field
+    return None
+
+
+def parse_request(text):
+    """Разбирает сообщение: словарь из ключей spread / budget / rounds / profit / price или None.
+    Числа можно подписывать словами («зазор 1.5», «круги 3», «3 круга») или писать по порядку:
+    зазор, бюджет, круги, профит (удобно через дефис: 1.5 - 15000 - 3 - 500)."""
     t = (text or "").strip().lower()
     if t.startswith("/"):
         parts = t.split(None, 1)
         t = parts[1] if len(parts) > 1 else ""
-    t = re.sub(r"(?<=\d)[\s\u00a0](?=\d)", "", t)
+
+    def join_thousands(m):                 # «15 000» -> «15000»; «3 500» после других чисел не склеиваем
+        if len(m.group(1)) == 1 and re.search(r"\d", t[:m.start()]):
+            return m.group(0)
+        return re.sub(r"\s", "", m.group(0))
+
+    t = re.sub(r"\b(\d{1,3})(?:\s\d{3})+(?!\d)", join_thousands, t)
     t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t).replace(",", ".")
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(к|k|тыс\.?|тис\.?)?\s*(грн|uah|₴)?", t)
-    if not m:
-        return None
-    v = float(m.group(1)) * (1000 if m.group(2) else 1)
-    return v if v > 0 else None
+    tokens = re.findall(r"[a-zа-яёіїє]+|\d+(?:\.\d+)?", t)
+    vals, free, label, i = {}, [], None, 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok[0].isdigit():
+            label = _field_of(tok) or label
+            i += 1
+            continue
+        v, j = float(tok), i + 1
+        mult = j < len(tokens) and tokens[j] in ("к", "k", "тыс", "тис")
+        if mult:
+            j += 1
+        field, label = label, None
+        if field in ("spread", "price", "rounds"):
+            mult = False
+        if mult:
+            v *= 1000
+        if field:
+            vals.setdefault(field, v)
+        elif (j < len(tokens) and _field_of(tokens[j]) == "rounds"
+              and v == int(v) and v < 100):          # «3 круга»
+            vals.setdefault("rounds", v)
+            j += 1
+        else:
+            free.append(v)
+        i = j
+    small_int = []
+    for v in free:                                   # числа без подписи
+        if v >= 100:
+            if "budget" not in vals:
+                vals["budget"] = v
+            elif "profit" not in vals:
+                vals["profit"] = v
+        elif v != int(v):
+            vals.setdefault("spread", v)             # дробное небольшое = зазор
+        else:
+            small_int.append(v)
+    for v in small_int:                              # целые небольшие: зазор, затем круги
+        if "spread" not in vals:
+            vals["spread"] = v
+        elif "rounds" not in vals:
+            vals["rounds"] = v
+    vals = {k: v for k, v in vals.items() if v > 0}
+    return vals or None
 
 
 def calc_for_amount(buys, sells, amount):
@@ -188,6 +332,69 @@ def build_calc_message(amount, results):
     return "\n".join(lines)
 
 
+def build_solve_message(req, buys, sells):
+    """Из любых трёх величин (зазор, бюджет, круги, профит) считает четвёртую."""
+    own_price = req.get("price")
+    p = own_price or (s3.reference_price(buys, "BUY") if buys else None)
+    if not p:
+        return "Не удалось получить цены рынка. Попробуйте позже."
+    s, B, N, P = (req.get(k) for k in ("spread", "budget", "rounds", "profit"))
+    if s and B:
+        per = B * s / p
+        if N:
+            P, what = per * N, "profit"
+        elif P:
+            N, what = P / per, "rounds"
+        else:
+            N, P, what = 1.0, per, "profit"
+    elif P and s:
+        N = N or 1.0
+        B, what = P * p / (s * N), "budget"
+    elif B and P:
+        N = N or 1.0
+        s, what = P * p / (B * N), "spread"
+    else:
+        return HELP_TEXT
+    per_round = B * s / p
+    n_text = f"{N:g}" if float(N).is_integer() else f"{N:.1f} (нужно {math.ceil(N)} полных)"
+    rows = [("spread", f"Зазор: {s:.2f} грн за 1 USDT"),
+            ("budget", f"Бюджет: {s1.fmt(B)} грн"),
+            ("rounds", f"Круги: {n_text}"),
+            ("profit", f"Профит: {s1.fmt(P)} грн ({P / B * 100:.1f}% от бюджета)")]
+    lines = ["🧮 Расчёт", ""]
+    for key, text in rows:
+        lines.append(("➜ " if key == what else "") + text)
+    if float(N) != 1.0:
+        lines.append(f"Профит за один круг: {s1.fmt(per_round)} грн")
+    if float(N).is_integer() and 1 < N <= 365:
+        reinvest = B * ((1 + s / p) ** N - 1)
+        lines.append(f"С реинвестом (прибыль идёт в оборот): ≈ {s1.fmt(reinvest)} грн")
+    lines.append(f"Цена покупки: {p:.2f} ({'ваша' if own_price else 'рынок сейчас'}), "
+                 f"продажа ≈ {p + s:.2f}")
+    lines.append("")
+    ok = [r for r in calc_for_amount(buys, sells, B) if r["spread"] >= s]
+    if ok:
+        r = ok[0]
+        note = f" (по лимиту объявления до {s1.fmt(r['trade'])} грн)" if r["partial"] else ""
+        lines.append(f"✅ Сейчас такой зазор есть: {r['buy']['exchange']} → "
+                     f"{r['sell']['exchange']}, спред {r['spread']:.2f}{note}")
+    else:
+        lines.append("❌ Для этой суммы связки с таким зазором сейчас нет.")
+    lines.append("Без комиссий и переводов между биржами."
+                 + (" Повторные круги предполагают тот же зазор, на рынке он меняется."
+                    if float(N) != 1.0 else ""))
+    return "\n".join(lines)
+
+
+def reply_for(text, buys, sells):
+    req = parse_request(text)
+    if not req:
+        return HELP_TEXT
+    if set(req) == {"budget"}:
+        return build_calc_message(req["budget"], calc_for_amount(buys, sells, req["budget"]))
+    return build_solve_message(req, buys, sells)
+
+
 def get_updates(token, offset):
     try:
         r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
@@ -201,29 +408,43 @@ def get_updates(token, offset):
     return r.json().get("result") or []
 
 
-def handle_requests(token, chat, state, buys, sells, log, now):
-    """Читает сообщения владельца и отвечает калькулятором."""
+def handle_requests(token, owner_chat, state, buys, sells, log, now):
+    """Читает личные сообщения боту и отвечает калькулятором."""
     updates = get_updates(token, state.get("update_offset", 0))
     if not updates:
         return
-    replies = []
+    jobs = []
     for u in updates:
         msg = u.get("message") or {}
-        if str((msg.get("chat") or {}).get("id")) != str(chat):
+        chat = msg.get("chat") or {}
+        if chat.get("type") != "private" or (msg.get("from") or {}).get("is_bot"):
+            continue
+        if not CALC_FOR_EVERYONE and str(chat.get("id")) != str(owner_chat):
             continue
         if now - msg.get("date", 0) > CALC_MAX_AGE:
             continue
-        text = msg.get("text") or ""
-        amount = parse_amount(text)
-        if amount is None:
-            replies.append(HELP_TEXT)
-        else:
-            replies.append(build_calc_message(amount, calc_for_amount(buys, sells, amount)))
-    for text in replies[-CALC_MAX_REPLIES:]:
-        send_telegram(token, chat, text)
-    log(f"Калькулятор: обработано сообщений {len(replies)}")
+        jobs.append((chat["id"], reply_for(msg.get("text") or "", buys, sells)))
+    per_chat, limited = {}, []
+    for chat_id, text in reversed(jobs):              # оставляем самые свежие
+        if per_chat.get(chat_id, 0) < CALC_MAX_PER_CHAT:
+            per_chat[chat_id] = per_chat.get(chat_id, 0) + 1
+            limited.append((chat_id, text))
+    limited = list(reversed(limited))[-CALC_MAX_REPLIES:]
+    sent = 0
+    for chat_id, text in limited:
+        try:
+            send_telegram(token, chat_id, text, REPLY_KB if text == HELP_TEXT else None)
+            sent += 1
+        except RuntimeError as e:
+            if "HTTP 4" in str(e):                    # человек заблокировал бота и т.п. - пропускаем
+                log(f"⚠️ Калькулятор: не удалось ответить в чат ({e})")
+                continue
+            raise
+    log(f"Калькулятор: сообщений {len(jobs)}, отправлено ответов {sent}")
     state["update_offset"] = max(u.get("update_id", 0) for u in updates) + 1
 
+
+# ---------- СБОР ДАННЫХ И ЗАПУСК ----------
 
 def collect(log):
     raw, errors = {"BUY": [], "SELL": []}, []
@@ -234,6 +455,8 @@ def collect(log):
             errors.append(f"{name} {side}: {type(e).__name__}")
             continue
         raw[side].extend(a for a in items if a["price"])
+    for side in raw:
+        raw[side] = drop_bad(raw[side], log)
     buys = s3.clean(raw["BUY"], log, "BUY", "BUY (я покупаю)")
     sells = s3.clean(raw["SELL"], log, "SELL", "SELL (я продаю)")
     total, ranked = s3.find_pairs(buys, sells)
@@ -262,7 +485,7 @@ def main():
     if should_send:
         text = build_message(ranked, new_keys)
         if token and chat:
-            send_telegram(token, chat, text)
+            send_signal(token, chat, text)
             sent_now = True
             log("✅ Сообщение отправлено в Telegram:")
         else:
